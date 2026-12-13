@@ -1,0 +1,746 @@
+name: Render Faktura 10s 60fps
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install system & Node dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
+          pip install numpy edge-tts
+          mkdir -p src audio subtitles frames out
+          npm init -y
+          npm pkg set type=module
+          npm install three@0.160.0 playwright
+          npx playwright install chromium --with-deps
+
+      - name: Generate Indonesian 2-speaker VO & 60fps timing
+        run: |
+          python3 - << 'EOF'
+          import asyncio, json, subprocess, wave, numpy as np
+          import edge_tts
+
+          lines = [
+              ("Raka",  "id-ID-ArdiNeural",  "Enam jam di tas, kok kopinya masih panas?"),
+              ("Nadia", "id-ID-GadisNeural", "Dindingnya dua lapis, tengahnya ruang hampa!"),
+              ("Raka",  "id-ID-ArdiNeural",  "Oh, pantes panasnya nggak bisa kabur!"),
+              ("Nadia", "id-ID-GadisNeural", "Makanya, pakai termos!"),
+          ]
+
+          async def gen_all():
+              for i, (_, voice, text) in enumerate(lines):
+                  comm = edge_tts.Communicate(text, voice, rate="+12%")
+                  await comm.save(f"audio/line_{i}.mp3")
+
+          asyncio.run(gen_all())
+
+          # Trim silences per line and measure exact durations
+          raw_durs = []
+          for i in range(len(lines)):
+              subprocess.run([
+                  "ffmpeg", "-y", "-i", f"audio/line_{i}.mp3",
+                  "-af", "silenceremove=start_periods=1:start_silence=0.03:start_threshold=-40dB,areverse,silenceremove=start_periods=1:start_silence=0.03:start_threshold=-40dB,areverse",
+                  "-ar", "48000", "-ac", "1", f"audio/line_{i}.wav"
+              ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+              with wave.open(f"audio/line_{i}.wav", "rb") as w:
+                  raw_durs.append(w.getnframes() / w.getframerate())
+
+          # Fit 4 lines + 0.25s gaps neatly into 9.85s
+          gaps = [0.25, 0.25, 0.25]
+          total_speech = sum(raw_durs)
+          avail = 9.85 - sum(gaps)
+          speed = max(1.0, total_speech / avail)
+
+          SR = 48000
+          full = np.zeros(int(10.0 * SR), dtype=np.float32)
+          cursor = 0.05
+          words = []
+          srt_lines = []
+
+          def fmt_srt(sec):
+              ms = int(round((sec - int(sec)) * 1000))
+              s = int(sec) % 60
+              m = (int(sec) // 60) % 60
+              return f"00:{m:02d}:{s:02d},{ms:03d}"
+
+          for i, (spk, _, text) in enumerate(lines):
+              if speed > 1.01:
+                  subprocess.run([
+                      "ffmpeg", "-y", "-i", f"audio/line_{i}.wav",
+                      "-af", f"atempo={speed:.4f}",
+                      "-ar", str(SR), "-ac", "1", f"audio/fit_{i}.wav"
+                  ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+              else:
+                  subprocess.run(["cp", f"audio/line_{i}.wav", f"audio/fit_{i}.wav"], check=True)
+
+              with wave.open(f"audio/fit_{i}.wav", "rb") as w:
+                  arr = np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16).astype(np.float32) / 32768.0
+
+              dur = len(arr) / SR
+              idx0 = int(cursor * SR)
+              idx1 = min(len(full), idx0 + len(arr))
+              full[idx0:idx1] = arr[:idx1 - idx0]
+
+              t0, t1 = cursor, cursor + dur
+              srt_lines.append(f"{i+1}\n{fmt_srt(t0)} --> {fmt_srt(t1)}\n[{spk}] {text}\n")
+
+              wlist = text.split()
+              wts = [max(2, len(w.strip(",.?!"))) for w in wlist]
+              tot = sum(wts)
+              wc = t0
+              for w_txt, wt in zip(wlist, wts):
+                  wd = dur * (wt / tot)
+                  words.append({
+                      "speaker": spk,
+                      "word": w_txt,
+                      "start": round(wc, 3),
+                      "end": round(wc + wd, 3),
+                      "startFrame": int(round(wc * 60)),
+                      "endFrame": int(round((wc + wd) * 60)),
+                  })
+                  wc += wd
+
+              cursor = t1 + (gaps[i] if i < len(gaps) else 0.0)
+
+          pcm = (np.clip(full, -0.99, 0.99) * 32767.0).astype(np.int16)
+          with wave.open("audio/voice.wav", "wb") as w:
+              w.setnchannels(1); w.setsampwidth(2); w.setframerate(SR); w.writeframes(pcm.tobytes())
+
+          env = []
+          spf = SR // 60
+          for f in range(600):
+              c = full[f*spf:(f+1)*spf]
+              rms = float(np.sqrt(np.mean(c**2))) if len(c) else 0.0
+              env.append(round(min(1.0, max(0.0, (rms - 0.015) / 0.14)), 3))
+
+          with open("audio/voice_env.json", "w") as fp:
+              json.dump({"fps": 60, "totalFrames": 600, "env": env}, fp)
+          with open("subtitles/words.json", "w") as fp:
+              json.dump({"fps": 60, "duration": 10.0, "words": words}, fp, indent=2)
+          with open("subtitles/subtitles.srt", "w") as fp:
+              fp.write("\n".join(srt_lines))
+          print("VO & 60fps timing generated OK!")
+          EOF
+
+      - name: Write 3D scene, characters, camera, subtitles & mixer
+        run: |
+          cat << 'EOF' > src/index.html
+          <!DOCTYPE html>
+          <html lang="id">
+          <head>
+            <meta charset="UTF-8" />
+            <title>Faktura Studio 10s 60fps</title>
+            <style>
+              * { margin: 0; padding: 0; box-sizing: border-box; }
+              html, body { width: 1080px; height: 1920px; overflow: hidden; background: #1a1512; }
+              #stage { position: relative; width: 1080px; height: 1920px; }
+              canvas { position: absolute; inset: 0; width: 1080px; height: 1920px; display: block; }
+            </style>
+            <script type="importmap">
+              { "imports": { "three": "/node_modules/three/build/three.module.js" } }
+            </script>
+          </head>
+          <body>
+            <div id="stage">
+              <canvas id="gl" width="1080" height="1920"></canvas>
+              <canvas id="hud" width="1080" height="1920"></canvas>
+            </div>
+            <script type="module" src="/src/main.js"></script>
+          </body>
+          </html>
+          EOF
+
+          cat << 'EOF' > src/characters.js
+          import * as THREE from 'three';
+
+          const gradData = new Uint8Array([95, 175, 255]);
+          const GRAD = new THREE.DataTexture(gradData, 3, 1, THREE.RedFormat);
+          GRAD.minFilter = THREE.NearestFilter;
+          GRAD.magFilter = THREE.NearestFilter;
+          GRAD.needsUpdate = true;
+          const INK_MAT = new THREE.MeshBasicMaterial({ color: 0x1e1815, side: THREE.BackSide });
+
+          export function addInkMesh(geo, colorHex, outlineScale = 1.045) {
+            const group = new THREE.Group();
+            const mat = new THREE.MeshToonMaterial({ color: colorHex, gradientMap: GRAD });
+            const mesh = new THREE.Mesh(geo, mat);
+            mesh.castShadow = true;
+            mesh.receiveShadow = true;
+            group.add(mesh);
+            const ink = new THREE.Mesh(geo, INK_MAT);
+            ink.scale.setScalar(outlineScale);
+            group.add(ink);
+            return { group, mesh, mat };
+          }
+
+          function createFaceCanvas() {
+            const canvas = document.createElement('canvas');
+            canvas.width = 512; canvas.height = 512;
+            const ctx = canvas.getContext('2d');
+            const tex = new THREE.CanvasTexture(canvas);
+            tex.colorSpace = THREE.SRGBColorSpace;
+            return { canvas, ctx, tex };
+          }
+
+          function drawFace(faceObj, opts) {
+            const { ctx, tex, canvas } = faceObj;
+            const { skinColor, eyeMode = 'normal', browMode = 'normal', mouthOpen = 0, blink = false } = opts;
+            ctx.clearRect(0, 0, canvas.width, canvas.height);
+            ctx.fillStyle = skinColor;
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+            ctx.fillStyle = 'rgba(235, 115, 105, 0.32)';
+            ctx.beginPath();
+            ctx.ellipse(145, 305, 34, 20, 0, 0, Math.PI * 2);
+            ctx.ellipse(367, 305, 34, 20, 0, 0, Math.PI * 2);
+            ctx.fill();
+
+            ctx.strokeStyle = '#1e1815';
+            ctx.fillStyle = '#1e1815';
+            ctx.lineCap = 'round';
+            ctx.lineWidth = 10;
+
+            for (const ex of [186, 326]) {
+              if (blink) {
+                ctx.beginPath(); ctx.moveTo(ex - 26, 245); ctx.quadraticCurveTo(ex, 258, ex + 26, 245); ctx.stroke();
+              } else if (eyeMode === 'happy') {
+                ctx.beginPath(); ctx.moveTo(ex - 26, 252); ctx.quadraticCurveTo(ex, 224, ex + 26, 252); ctx.stroke();
+              } else if (eyeMode === 'wide') {
+                ctx.fillStyle = '#ffffff'; ctx.beginPath(); ctx.ellipse(ex, 242, 32, 38, 0, 0, Math.PI * 2); ctx.fill();
+                ctx.lineWidth = 7; ctx.stroke();
+                ctx.fillStyle = '#1e1815'; ctx.beginPath(); ctx.arc(ex, 244, 15, 0, Math.PI * 2); ctx.fill();
+                ctx.fillStyle = '#ffffff'; ctx.beginPath(); ctx.arc(ex - 5, 236, 5, 0, Math.PI * 2); ctx.fill();
+                ctx.lineWidth = 10;
+              } else {
+                ctx.beginPath(); ctx.ellipse(ex, 242, 22, 30, 0, 0, Math.PI * 2); ctx.fill();
+                ctx.fillStyle = '#ffffff'; ctx.beginPath(); ctx.arc(ex - 7, 231, 7, 0, Math.PI * 2); ctx.fill();
+                ctx.fillStyle = '#1e1815';
+              }
+            }
+
+            ctx.lineWidth = 9;
+            if (browMode === 'curious') {
+              ctx.beginPath(); ctx.moveTo(154, 194); ctx.quadraticCurveTo(186, 178, 218, 192);
+              ctx.moveTo(294, 184); ctx.quadraticCurveTo(326, 166, 358, 186); ctx.stroke();
+            } else if (browMode === 'shock') {
+              ctx.beginPath(); ctx.moveTo(152, 174); ctx.quadraticCurveTo(186, 152, 220, 176);
+              ctx.moveTo(292, 176); ctx.quadraticCurveTo(326, 152, 360, 174); ctx.stroke();
+            } else {
+              ctx.beginPath(); ctx.moveTo(156, 192); ctx.quadraticCurveTo(186, 184, 216, 192);
+              ctx.moveTo(296, 192); ctx.quadraticCurveTo(326, 184, 356, 192); ctx.stroke();
+            }
+
+            const openH = 6 + mouthOpen * 34;
+            ctx.fillStyle = '#7b2228'; ctx.strokeStyle = '#1e1815'; ctx.lineWidth = 7;
+            if (mouthOpen < 0.08) {
+              ctx.beginPath();
+              if (eyeMode === 'happy') { ctx.moveTo(222, 332); ctx.quadraticCurveTo(256, 358, 290, 332); }
+              else { ctx.moveTo(226, 336); ctx.quadraticCurveTo(256, 348, 286, 336); }
+              ctx.stroke();
+            } else {
+              ctx.beginPath(); ctx.ellipse(256, 338, 28 + mouthOpen * 8, openH, 0, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+              ctx.fillStyle = '#e56b6f'; ctx.beginPath(); ctx.ellipse(256, 338 + openH * 0.35, 16, Math.max(3, openH * 0.35), 0, 0, Math.PI * 2); ctx.fill();
+            }
+            tex.needsUpdate = true;
+          }
+
+          function buildHuman(config) {
+            const root = new THREE.Group();
+            const bodyPivot = new THREE.Group();
+            root.add(bodyPivot);
+
+            const torso = addInkMesh(new THREE.CylinderGeometry(0.20, 0.23, 0.56, 20), config.shirtColor);
+            torso.group.position.y = 0.28; bodyPivot.add(torso.group);
+
+            const collar = addInkMesh(new THREE.CylinderGeometry(0.11, 0.13, 0.07, 16), config.accentColor, 1.06);
+            collar.group.position.y = 0.56; bodyPivot.add(collar.group);
+
+            const neck = addInkMesh(new THREE.CylinderGeometry(0.065, 0.075, 0.10, 14), config.skinColor, 1.06);
+            neck.group.position.y = 0.60; bodyPivot.add(neck.group);
+
+            const headPivot = new THREE.Group();
+            headPivot.position.y = 0.66; bodyPivot.add(headPivot);
+
+            const head = addInkMesh(new THREE.SphereGeometry(0.23, 24, 20), config.skinColor);
+            head.group.position.y = 0.21; head.group.scale.set(0.98, 1.05, 0.96); headPivot.add(head.group);
+
+            const faceObj = createFaceCanvas();
+            const faceGeo = new THREE.SphereGeometry(0.234, 24, 18, -Math.PI * 0.32, Math.PI * 0.64, Math.PI * 0.24, Math.PI * 0.52);
+            faceGeo.rotateY(Math.PI * 0.5);
+            const faceMesh = new THREE.Mesh(faceGeo, new THREE.MeshBasicMaterial({ map: faceObj.tex }));
+            faceMesh.position.y = 0.21; faceMesh.scale.set(0.98, 1.05, 0.96); headPivot.add(faceMesh);
+
+            if (config.style === 'raka') {
+              const hair = addInkMesh(new THREE.SphereGeometry(0.245, 22, 16, 0, Math.PI * 2, 0, Math.PI * 0.56), 0x231b18, 1.04);
+              hair.group.position.set(0, 0.23, -0.02); hair.group.rotation.x = -0.25; headPivot.add(hair.group);
+              const jambul = addInkMesh(new THREE.SphereGeometry(0.11, 14, 12), 0x231b18, 1.06);
+              jambul.group.position.set(0.03, 0.43, 0.10); jambul.group.scale.set(1.25, 0.85, 1.15); headPivot.add(jambul.group);
+            } else {
+              const hGeo = new THREE.SphereGeometry(0.255, 24, 18, Math.PI * 0.34, Math.PI * 1.32, 0, Math.PI * 0.78);
+              hGeo.rotateY(-Math.PI * 0.5);
+              const hood = addInkMesh(hGeo, config.hijabColor, 1.04);
+              hood.group.position.set(0, 0.21, -0.01); headPivot.add(hood.group);
+              const drape = addInkMesh(new THREE.ConeGeometry(0.24, 0.40, 20), config.hijabColor, 1.04);
+              drape.group.position.set(0, 0.02, -0.03); drape.group.scale.set(1.05, 1.0, 0.85); headPivot.add(drape.group);
+            }
+
+            function makeArm(side) {
+              const shoulder = new THREE.Group();
+              shoulder.position.set(side * 0.24, 0.50, 0); bodyPivot.add(shoulder);
+              const up = addInkMesh(new THREE.CylinderGeometry(0.052, 0.048, 0.24, 12), config.shirtColor, 1.06);
+              up.group.position.y = -0.12; shoulder.add(up.group);
+              const elbow = new THREE.Group(); elbow.position.y = -0.24; shoulder.add(elbow);
+              const fo = addInkMesh(new THREE.CylinderGeometry(0.046, 0.040, 0.22, 12), config.skinColor, 1.06);
+              fo.group.position.y = -0.11; elbow.add(fo.group);
+              const ha = addInkMesh(new THREE.SphereGeometry(0.052, 12, 10), config.skinColor, 1.07);
+              ha.group.position.y = -0.23; elbow.add(ha.group);
+              return { shoulder, elbow };
+            }
+
+            return { root, bodyPivot, headPivot, armL: makeArm(-1), armR: makeArm(1), faceObj, skinHexStr: config.skinHexStr, lastFaceKey: '' };
+          }
+
+          const easeOutBack = (x) => { const c1 = 1.70158, c3 = c1 + 1; return 1 + c3 * Math.pow(x - 1, 3) + c1 * Math.pow(x - 1, 2); };
+          const clamp01 = (v) => Math.max(0, Math.min(1, v));
+
+          export function createCast(scene) {
+            const raka = buildHuman({ style: 'raka', skinColor: 0xe6b48a, skinHexStr: '#e6b48a', shirtColor: 0xf4f5f7, accentColor: 0x2563eb });
+            raka.root.position.set(-0.68, -0.05, -0.45); raka.root.rotation.y = 0.22; scene.add(raka.root);
+
+            const nadia = buildHuman({ style: 'nadia', skinColor: 0xf0c29e, skinHexStr: '#f0c29e', shirtColor: 0xfaf6f0, accentColor: 0xe11d48, hijabColor: 0xf4b6c2 });
+            nadia.root.position.set(0.68, -0.05, -0.45); nadia.root.rotation.y = -0.25; scene.add(nadia.root);
+
+            function update(f, envVal) {
+              const t = f / 60;
+              const rakaBlink = (f % 150) >= 82 && (f % 150) <= 88;
+              const nadiaBlink = (f % 165) >= 110 && (f % 165) <= 116;
+              const rakaSpk = (f <= 135) || (f >= 310 && f <= 470);
+              const nadiaSpk = (f >= 138 && f <= 308) || (f >= 475);
+
+              raka.bodyPivot.position.y = Math.sin(t * 3.0) * 0.008;
+              raka.headPivot.rotation.z = Math.sin(t * 2.2) * 0.025;
+
+              let rakaEye = 'normal', rakaBrow = 'normal';
+              if (f < 145) {
+                raka.bodyPivot.rotation.x = 0.08 * clamp01(f / 45);
+                raka.headPivot.rotation.y = 0.14;
+                raka.armR.shoulder.rotation.x = -0.55 - Math.sin(t * 6) * 0.12;
+                raka.armR.elbow.rotation.x = -0.65;
+                raka.armL.shoulder.rotation.x = -0.15;
+                raka.armL.elbow.rotation.x = -0.35;
+                rakaBrow = 'curious';
+              } else if (f >= 315 && f <= 475) {
+                const p = easeOutBack(clamp01((f - 315) / 18));
+                raka.bodyPivot.rotation.x = -0.06 * p;
+                raka.headPivot.rotation.y = 0.06;
+                raka.armL.shoulder.rotation.set(-0.95 * p, 0, -0.35 * p);
+                raka.armL.elbow.rotation.x = -0.85 * p;
+                raka.armR.shoulder.rotation.set(-0.95 * p, 0, 0.35 * p);
+                raka.armR.elbow.rotation.x = -0.85 * p;
+                rakaEye = 'wide'; rakaBrow = 'shock';
+              } else {
+                raka.bodyPivot.rotation.x = 0.04 * clamp01((f - 475) / 45);
+                raka.headPivot.rotation.y = 0.12;
+                raka.armL.shoulder.rotation.set(-0.2, 0, -0.08); raka.armL.elbow.rotation.x = -0.4;
+                raka.armR.shoulder.rotation.set(-0.35, 0, 0.05); raka.armR.elbow.rotation.x = -0.5;
+                if (f > 510) rakaEye = 'happy';
+              }
+
+              nadia.bodyPivot.position.y = Math.sin(t * 3.0 + 1.2) * 0.008;
+              nadia.headPivot.rotation.z = Math.sin(t * 2.0 + 0.8) * 0.02;
+
+              let nadiaEye = 'normal', nadiaBrow = 'normal';
+              if (f >= 140 && f <= 315) {
+                const snap = easeOutBack(clamp01((f - 145) / 15));
+                nadia.headPivot.rotation.y = -0.22;
+                nadia.armL.shoulder.rotation.set(-0.85 * snap, 0, -0.28 * snap);
+                nadia.armL.elbow.rotation.x = -0.60 * snap;
+                nadia.armR.shoulder.rotation.x = -0.25; nadia.armR.elbow.rotation.x = -0.45;
+                nadiaBrow = 'curious';
+              } else if (f >= 480) {
+                nadiaEye = 'happy';
+                nadia.headPivot.rotation.y = -0.15;
+                nadia.armL.shoulder.rotation.set(-0.35, 0, -0.15); nadia.armL.elbow.rotation.x = -0.6;
+                nadia.armR.shoulder.rotation.set(-0.25, 0, 0.08); nadia.armR.elbow.rotation.x = -0.4;
+              } else {
+                nadia.headPivot.rotation.y = -0.15;
+                nadia.armL.shoulder.rotation.set(-0.2, 0, -0.06); nadia.armL.elbow.rotation.x = -0.35;
+                nadia.armR.shoulder.rotation.set(-0.2, 0, 0.06); nadia.armR.elbow.rotation.x = -0.35;
+              }
+
+              const rM = rakaSpk ? Math.round(envVal * 10) / 10 : 0;
+              const nM = nadiaSpk ? Math.round(envVal * 10) / 10 : 0;
+              const rK = `${rakaEye}_${rakaBrow}_${rM}_${rakaBlink}`;
+              if (rK !== raka.lastFaceKey) {
+                drawFace(raka.faceObj, { skinColor: raka.skinHexStr, eyeMode: rakaEye, browMode: rakaBrow, mouthOpen: rM, blink: rakaBlink });
+                raka.lastFaceKey = rK;
+              }
+              const nK = `${nadiaEye}_${nadiaBrow}_${nM}_${nadiaBlink}`;
+              if (nK !== nadia.lastFaceKey) {
+                drawFace(nadia.faceObj, { skinColor: nadia.skinHexStr, eyeMode: nadiaEye, browMode: nadiaBrow, mouthOpen: nM, blink: nadiaBlink });
+                nadia.lastFaceKey = nK;
+              }
+            }
+            return { update };
+          }
+          EOF
+
+          cat << 'EOF' > src/world.js
+          import * as THREE from 'three';
+          import { addInkMesh } from './characters.js';
+
+          function makeTileTex() {
+            const c = document.createElement('canvas'); c.width = 512; c.height = 512;
+            const ctx = c.getContext('2d');
+            ctx.fillStyle = '#f3eadb'; ctx.fillRect(0, 0, 512, 512);
+            ctx.strokeStyle = '#d9ccb8'; ctx.lineWidth = 4;
+            for (let i = 0; i <= 512; i += 64) {
+              ctx.beginPath(); ctx.moveTo(i, 0); ctx.lineTo(i, 512); ctx.stroke();
+              ctx.beginPath(); ctx.moveTo(0, i); ctx.lineTo(512, i); ctx.stroke();
+            }
+            const t = new THREE.CanvasTexture(c); t.wrapS = t.wrapT = THREE.RepeatWrapping; t.repeat.set(4, 3); t.colorSpace = THREE.SRGBColorSpace;
+            return t;
+          }
+
+          function makeWoodTex() {
+            const c = document.createElement('canvas'); c.width = 512; c.height = 512;
+            const ctx = c.getContext('2d');
+            ctx.fillStyle = '#b97b45'; ctx.fillRect(0, 0, 512, 512);
+            ctx.strokeStyle = '#9c6232'; ctx.lineWidth = 5;
+            for (let y = 20; y < 512; y += 34) {
+              ctx.beginPath(); ctx.moveTo(0, y); ctx.bezierCurveTo(160, y - 8, 340, y + 8, 512, y); ctx.stroke();
+            }
+            const t = new THREE.CanvasTexture(c); t.wrapS = t.wrapT = THREE.RepeatWrapping; t.repeat.set(2, 2); t.colorSpace = THREE.SRGBColorSpace;
+            return t;
+          }
+
+          const smoothstep = (a, b, x) => { const t = Math.max(0, Math.min(1, (x - a) / (b - a))); return t * t * (3 - 2 * t); };
+
+          export function createWorld(scene) {
+            scene.background = new THREE.Color(0xefe4d2);
+            scene.fog = new THREE.Fog(0xefe4d2, 5.5, 14);
+            scene.add(new THREE.HemisphereLight(0xdbeafe, 0x8a5a36, 0.75));
+            const key = new THREE.DirectionalLight(0xfff1d6, 1.35);
+            key.position.set(2.5, 4.5, 3.2); key.castShadow = true; key.shadow.mapSize.set(1024, 1024); key.shadow.bias = -0.001;
+            scene.add(key);
+            const lampLight = new THREE.PointLight(0xffb347, 1.8, 5.0);
+            lampLight.position.set(-1.15, 0.85, -0.2); scene.add(lampLight);
+
+            const wall = new THREE.Mesh(new THREE.PlaneGeometry(10, 6), new THREE.MeshToonMaterial({ map: makeTileTex() }));
+            wall.position.set(0, 1.8, -1.6); wall.receiveShadow = true; scene.add(wall);
+
+            const table = new THREE.Mesh(new THREE.BoxGeometry(4.6, 0.16, 2.2), new THREE.MeshToonMaterial({ map: makeWoodTex() }));
+            table.position.set(0, -0.08, 0.0); table.receiveShadow = true; scene.add(table);
+
+            const lamp = new THREE.Group(); lamp.position.set(-1.15, 0, -0.25);
+            const lBase = addInkMesh(new THREE.CylinderGeometry(0.12, 0.14, 0.04, 16), 0x3b332f); lBase.group.position.y = 0.02; lamp.add(lBase.group);
+            const lPole = addInkMesh(new THREE.CylinderGeometry(0.02, 0.02, 0.65, 10), 0x3b332f); lPole.group.position.y = 0.34; lamp.add(lPole.group);
+            const shade = new THREE.Mesh(new THREE.ConeGeometry(0.20, 0.22, 18, 1, true), new THREE.MeshBasicMaterial({ color: 0xffd280, side: THREE.DoubleSide }));
+            shade.position.y = 0.68; lamp.add(shade); scene.add(lamp);
+
+            const mug = new THREE.Group(); mug.position.set(0.36, 0, 0.28);
+            const mBody = addInkMesh(new THREE.CylinderGeometry(0.11, 0.10, 0.22, 20), 0xf8fafc); mBody.group.position.y = 0.11; mug.add(mBody.group);
+            const mStripe = addInkMesh(new THREE.CylinderGeometry(0.112, 0.108, 0.04, 20), 0x0ea5e9, 1.02); mStripe.group.position.y = 0.07; mug.add(mStripe.group);
+            const mCoffee = new THREE.Mesh(new THREE.CylinderGeometry(0.095, 0.095, 0.02, 18), new THREE.MeshBasicMaterial({ color: 0x3e2214 }));
+            mCoffee.position.y = 0.205; mug.add(mCoffee); scene.add(mug);
+
+            const thermos = new THREE.Group(); thermos.position.set(0, 0, 0.22); scene.add(thermos);
+            const backShell = addInkMesh(new THREE.CylinderGeometry(0.15, 0.15, 0.72, 24, 1, false, Math.PI * 0.55, Math.PI * 1.15), 0xd93829, 1.035);
+            backShell.group.position.y = 0.36; thermos.add(backShell.group);
+
+            const frontDoor = new THREE.Group(); frontDoor.position.y = 0.36; thermos.add(frontDoor);
+            const frontShell = addInkMesh(new THREE.CylinderGeometry(0.15, 0.15, 0.72, 24, 1, false, -Math.PI * 0.30, Math.PI * 0.85), 0xd93829, 1.035);
+            frontDoor.add(frontShell.group);
+
+            const cap = addInkMesh(new THREE.CylinderGeometry(0.155, 0.155, 0.13, 24), 0xc82c1e, 1.04); cap.group.position.y = 0.785; thermos.add(cap.group);
+            const outerWall = new THREE.Mesh(new THREE.CylinderGeometry(0.142, 0.142, 0.68, 24, 1, true, Math.PI * 0.55, Math.PI * 1.15), new THREE.MeshToonMaterial({ color: 0xd1d5db, side: THREE.DoubleSide }));
+            outerWall.position.y = 0.36; thermos.add(outerWall);
+            const vacuum = new THREE.Mesh(new THREE.CylinderGeometry(0.125, 0.125, 0.66, 24, 1, true, Math.PI * 0.55, Math.PI * 1.15), new THREE.MeshBasicMaterial({ color: 0x171717, side: THREE.DoubleSide }));
+            vacuum.position.y = 0.36; thermos.add(vacuum);
+            const innerWall = new THREE.Mesh(new THREE.CylinderGeometry(0.105, 0.105, 0.64, 24), new THREE.MeshToonMaterial({ color: 0xe5e7eb }));
+            innerWall.position.y = 0.36; thermos.add(innerWall);
+            const coffeeCore = new THREE.Mesh(new THREE.CylinderGeometry(0.092, 0.092, 0.56, 20), new THREE.MeshBasicMaterial({ color: 0xc2410c }));
+            coffeeCore.position.y = 0.34; thermos.add(coffeeCore);
+
+            const steam = [], heat = [];
+            for (let i = 0; i < 8; i++) {
+              const p = new THREE.Mesh(new THREE.SphereGeometry(0.024, 8, 8), new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.65 }));
+              scene.add(p); steam.push(p);
+            }
+            for (let i = 0; i < 6; i++) {
+              const p = new THREE.Mesh(new THREE.SphereGeometry(0.018, 8, 8), new THREE.MeshBasicMaterial({ color: 0xfacc15 }));
+              thermos.add(p); heat.push(p);
+            }
+
+            const calloutAnchors = {
+              dindingLuar: new THREE.Vector3(0.145, 0.52, 0.22),
+              ruangHampa: new THREE.Vector3(0.12, 0.38, 0.24),
+              dindingDalam: new THREE.Vector3(0.095, 0.24, 0.26),
+            };
+
+            function update(f) {
+              const t = f / 60;
+              let cutaway = 0;
+              if (f >= 150 && f < 475) cutaway = smoothstep(150, 210, f);
+              else if (f >= 475) cutaway = 1.0 - smoothstep(475, 535, f);
+
+              frontDoor.rotation.y = -cutaway * 1.85;
+              frontDoor.position.x = -cutaway * 0.22;
+              frontDoor.visible = cutaway < 0.98;
+
+              for (let i = 0; i < steam.length; i++) {
+                const ph = (t * 0.8 + i * 0.14) % 1.0;
+                steam[i].position.set(Math.sin(t * 3 + i) * 0.04, 0.88 + ph * 0.36, 0.22 + Math.cos(t * 2 + i) * 0.03);
+                steam[i].scale.setScalar(0.6 + ph * 1.1);
+              }
+              for (let i = 0; i < heat.length; i++) {
+                heat[i].visible = cutaway > 0.25;
+                const b = Math.abs(Math.sin(t * 6.5 + i * 1.1));
+                heat[i].position.set(b * 0.075 * (i % 2 === 0 ? 1 : -1), 0.16 + (i / 6) * 0.38, 0.105);
+              }
+              return { cutaway, calloutAnchors };
+            }
+            return { update };
+          }
+          EOF
+
+          cat << 'EOF' > src/camera.js
+          const smootherstep = (t) => { const x = Math.max(0, Math.min(1, t)); return x * x * x * (x * (x * 6 - 15) + 10); };
+          const lerp = (a, b, t) => a + (b - a) * t;
+          const KEYS = [
+            [0,   [-0.35, 0.72, 2.05], [-0.22, 0.56, -0.05], 40,  0.0],
+            [126, [-0.42, 0.78, 1.72], [-0.45, 0.72, -0.25], 38,  2.2],
+            [152, [ 0.38, 0.80, 1.75], [ 0.35, 0.68, -0.10], 39, -1.5],
+            [288, [ 0.16, 0.54, 1.28], [ 0.04, 0.42,  0.22], 36,  0.0],
+            [318, [-0.54, 0.88, 1.24], [-0.66, 0.82, -0.42], 34, -3.2],
+            [456, [ 0.00, 0.85, 2.38], [ 0.00, 0.56, -0.10], 42,  0.0],
+            [599, [-0.35, 0.72, 2.05], [-0.22, 0.56, -0.05], 40,  0.0],
+          ];
+          export function camAt(f) {
+            let k0 = KEYS[0], k1 = KEYS[KEYS.length - 1];
+            for (let i = 0; i < KEYS.length - 1; i++) {
+              if (f >= KEYS[i][0] && f <= KEYS[i + 1][0]) { k0 = KEYS[i]; k1 = KEYS[i + 1]; break; }
+            }
+            const u = smootherstep((f - k0[0]) / Math.max(1, k1[0] - k0[0]));
+            let px = lerp(k0[1][0], k1[1][0], u), py = lerp(k0[1][1], k1[1][1], u), pz = lerp(k0[1][2], k1[1][2], u);
+            let roll = lerp(k0[4], k1[4], u);
+            const t = f / 60;
+            px += Math.sin(t * 1.9) * 0.006; py += Math.cos(t * 2.3) * 0.005;
+            if (f >= 315 && f <= 327) {
+              const d = 1.0 - (f - 315) / 12;
+              px += Math.sin(f * 2.7) * 0.028 * d; py += Math.cos(f * 3.1) * 0.022 * d; roll += Math.sin(f * 2.1) * 1.4 * d;
+            }
+            return { pos: [px, py, pz], target: [lerp(k0[2][0], k1[2][0], u), lerp(k0[2][1], k1[2][1], u), lerp(k0[2][2], k1[2][2], u)], fov: lerp(k0[3], k1[3], u), rollRad: (roll * Math.PI) / 180 };
+          }
+          EOF
+
+          cat << 'EOF' > src/subtitles.js
+          function roundRect(ctx, x, y, w, h, r) {
+            ctx.beginPath(); ctx.moveTo(x + r, y); ctx.lineTo(x + w - r, y); ctx.quadraticCurveTo(x + w, y, x + w, y + r);
+            ctx.lineTo(x + w, y + h - r); ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+            ctx.lineTo(x + r, y + h); ctx.quadraticCurveTo(x, y + h, x, y + h - r);
+            ctx.lineTo(x, y + r); ctx.quadraticCurveTo(x, y, x + r, y); ctx.closePath();
+          }
+          function proj(v3, cam) {
+            const v = v3.clone().project(cam);
+            return { x: (v.x * 0.5 + 0.5) * 1080, y: (-v.y * 0.5 + 0.5) * 1920 };
+          }
+          export function drawHUD(ctx, f, wordsData, worldState, camera) {
+            ctx.clearRect(0, 0, 1080, 1920);
+            ctx.save();
+            ctx.fillStyle = 'rgba(28, 22, 18, 0.72)'; roundRect(ctx, 56, 76, 360, 56, 14); ctx.fill();
+            ctx.fillStyle = '#facc15'; ctx.font = 'bold 24px sans-serif'; ctx.fillText('FAKTURA · ULIK', 80, 112);
+            ctx.fillStyle = '#f8fafc'; ctx.font = '600 22px sans-serif'; ctx.fillText('TERMOS 75°C', 284, 112);
+            ctx.restore();
+
+            if (worldState.cutaway > 0.35) {
+              ctx.save(); ctx.globalAlpha = Math.min(1, (worldState.cutaway - 0.35) / 0.35);
+              for (const lbl of [
+                { text: 'DINDING LUAR', anchor: worldState.calloutAnchors.dindingLuar, dy: -30 },
+                { text: 'RUANG HAMPA', anchor: worldState.calloutAnchors.ruangHampa, dy: 0 },
+                { text: 'DINDING DALAM', anchor: worldState.calloutAnchors.dindingDalam, dy: 30 },
+              ]) {
+                const p = proj(lbl.anchor, camera);
+                const bx = Math.min(760, p.x + 110), by = p.y + lbl.dy;
+                ctx.strokeStyle = '#facc15'; ctx.lineWidth = 4; ctx.beginPath(); ctx.moveTo(p.x, p.y); ctx.lineTo(bx, by); ctx.stroke();
+                ctx.fillStyle = '#facc15'; ctx.beginPath(); ctx.arc(p.x, p.y, 7, 0, Math.PI * 2); ctx.fill();
+                ctx.fillStyle = 'rgba(20, 18, 16, 0.88)'; roundRect(ctx, bx, by - 22, 224, 44, 10); ctx.fill();
+                ctx.fillStyle = '#fef08a'; ctx.font = 'bold 21px sans-serif'; ctx.fillText(lbl.text, bx + 16, by + 7);
+              }
+              ctx.restore();
+            }
+
+            const words = wordsData.words;
+            const activeIdx = words.findIndex((w) => f >= w.startFrame && f <= w.endFrame);
+            if (activeIdx === -1) return;
+            const aw = words[activeIdx], spk = aw.speaker;
+            const same = words.filter((w) => w.speaker === spk && Math.abs(w.startFrame - aw.startFrame) < 120);
+            const winStart = Math.floor(same.indexOf(aw) / 4) * 4;
+            const vis = same.slice(winStart, winStart + 4);
+
+            ctx.save();
+            ctx.font = 'bold 26px sans-serif';
+            const bw = ctx.measureText(spk.toUpperCase()).width + 44;
+            roundRect(ctx, 540 - bw / 2, 1418, bw, 44, 12);
+            ctx.fillStyle = spk === 'Raka' ? '#2563eb' : '#e11d48'; ctx.fill();
+            ctx.fillStyle = '#ffffff'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+            ctx.fillText(spk.toUpperCase(), 540, 1441);
+
+            ctx.font = '900 54px sans-serif';
+            const sw = 18, ws = vis.map((w) => ctx.measureText(w.word).width);
+            let cx = 540 - (ws.reduce((a, b) => a + b, 0) + sw * Math.max(0, vis.length - 1)) / 2;
+            ctx.textAlign = 'left';
+            for (let i = 0; i < vis.length; i++) {
+              const cur = vis[i] === aw;
+              if (cur) { roundRect(ctx, cx - 12, 1478, ws[i] + 24, 76, 16); ctx.fillStyle = '#facc15'; ctx.fill(); }
+              ctx.lineWidth = 11; ctx.strokeStyle = '#181411'; ctx.lineJoin = 'round'; ctx.strokeText(vis[i].word, cx, 1516);
+              ctx.fillStyle = cur ? '#181411' : '#ffffff'; ctx.fillText(vis[i].word, cx, 1516);
+              cx += ws[i] + sw;
+            }
+            ctx.restore();
+          }
+          EOF
+
+          cat << 'EOF' > src/main.js
+          import * as THREE from 'three';
+          import { createWorld } from './world.js';
+          import { createCast } from './characters.js';
+          import { camAt } from './camera.js';
+          import { drawHUD } from './subtitles.js';
+
+          const W = 1080, H = 1920;
+          const glCanvas = document.getElementById('gl'), hudCanvas = document.getElementById('hud');
+          const hudCtx = hudCanvas.getContext('2d');
+          const renderer = new THREE.WebGLRenderer({ canvas: glCanvas, antialias: true, preserveDrawingBuffer: true });
+          renderer.setSize(W, H, false); renderer.setPixelRatio(1);
+          renderer.shadowMap.enabled = true; renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+          renderer.outputColorSpace = THREE.SRGBColorSpace;
+
+          const scene = new THREE.Scene();
+          const camera = new THREE.PerspectiveCamera(40, W / H, 0.1, 50);
+          const world = createWorld(scene);
+          const cast = createCast(scene);
+
+          const [envResp, wordsResp] = await Promise.all([fetch('/audio/voice_env.json'), fetch('/subtitles/words.json')]);
+          const envData = await envResp.json(), wordsData = await wordsResp.json();
+          const comp = document.createElement('canvas'); comp.width = W; comp.height = H;
+          const compCtx = comp.getContext('2d');
+
+          window.renderFrame = function (f) {
+            const frame = Math.max(0, Math.min(599, Math.floor(f)));
+            const ws = world.update(frame);
+            cast.update(frame, envData.env[frame] ?? 0);
+            const cam = camAt(frame);
+            camera.fov = cam.fov; camera.position.set(...cam.pos); camera.lookAt(...cam.target);
+            camera.rotateZ(cam.rollRad); camera.updateProjectionMatrix(); camera.updateMatrixWorld();
+            renderer.render(scene, camera);
+            drawHUD(hudCtx, frame, wordsData, ws, camera);
+            compCtx.drawImage(glCanvas, 0, 0); compCtx.drawImage(hudCanvas, 0, 0);
+            return comp.toDataURL('image/jpeg', 0.94);
+          };
+          window.renderFrame(0);
+          window.ready = true;
+          EOF
+
+          cat << 'EOF' > render.mjs
+          import http from 'node:http';
+          import fs from 'node:fs';
+          import path from 'node:path';
+          import { chromium } from 'playwright';
+
+          const ROOT = process.cwd();
+          const MIME = { '.html': 'text/html', '.js': 'application/javascript', '.json': 'application/json' };
+          const server = http.createServer((req, res) => {
+            const p = path.join(ROOT, (req.url || '/') === '/' ? 'src/index.html' : req.url.split('?')[0]);
+            if (!fs.existsSync(p)) { res.writeHead(404); res.end(); return; }
+            res.writeHead(200, { 'Content-Type': MIME[path.extname(p)] || 'application/octet-stream' });
+            fs.createReadStream(p).pipe(res);
+          });
+          await new Promise((r) => server.listen(0, '127.0.0.1', r));
+          const url = `http://127.0.0.1:${server.address().port}/`;
+          const browser = await chromium.launch({
+            headless: true,
+            args: ['--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist', '--no-sandbox'],
+          });
+          const page = await browser.newPage({ viewport: { width: 1080, height: 1920 } });
+          await page.goto(url, { waitUntil: 'networkidle' });
+          await page.waitForFunction(() => window.ready === true);
+          for (let f = 0; f < 600; f++) {
+            const dataUrl = await page.evaluate((fr) => window.renderFrame(fr), f);
+            fs.writeFileSync(`frames/f${String(f).padStart(4, '0')}.jpg`, Buffer.from(dataUrl.split(',')[1], 'base64'));
+            if ((f + 1) % 60 === 0) console.log(`Rendered ${f + 1}/600 frames`);
+          }
+          await browser.close();
+          server.close();
+          EOF
+
+          cat << 'EOF' > audio/audio_mix.py
+          import subprocess, wave, numpy as np
+          SR, N = 48000, 480000
+          with wave.open("audio/voice.wav", "rb") as w:
+              v = np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16).astype(np.float32) / 32768.0
+          v = np.pad(v, (0, max(0, N - len(v))))[:N]
+
+          music = np.zeros(N, dtype=np.float32)
+          notes = [261.63, 329.63, 392.00, 523.25, 293.66, 349.23, 440.00, 523.25]
+          for i in range(40):
+              t0 = i * 0.25
+              if 5.15 <= t0 <= 5.65: continue
+              i0, i1 = int(t0 * SR), min(N, int((t0 + 0.24) * SR))
+              lt = np.arange(i1 - i0) / SR
+              music[i0:i1] += 0.22 * np.exp(-lt * 14) * np.sin(2 * np.pi * notes[i % len(notes)] * lt)
+
+          sfx = np.zeros(N, dtype=np.float32)
+          def pop(t0, f0, f1):
+              i0, i1 = int(t0 * SR), min(N, int((t0 + 0.09) * SR))
+              lt = np.arange(i1 - i0) / SR
+              ph = 2 * np.pi * np.cumsum(np.linspace(f0, f1, len(lt))) / SR
+              sfx[i0:i1] += 0.30 * np.exp(-lt * 30) * np.sin(ph)
+          pop(0.05, 240, 420); pop(2.55, 500, 1100); pop(5.25, 380, 860); pop(8.05, 600, 1200)
+
+          win = int(0.05 * SR)
+          bl = np.array([np.sqrt(np.mean(v[i:i+win]**2)) for i in range(0, N - win, win)])
+          v_rms = float(np.sqrt(np.mean(bl[bl > 0.02]**2)))
+          m_sc = music * ((0.5 * v_rms) / (np.sqrt(np.mean(music**2)) + 1e-9))
+          s_sc = sfx * 0.35
+          mix = np.clip(v + m_sc + s_sc, -0.99, 0.99)
+          with wave.open("audio/mix_raw.wav", "wb") as w:
+              w.setnchannels(1); w.setsampwidth(2); w.setframerate(SR); w.writeframes((mix * 32767).astype(np.int16).tobytes())
+          subprocess.run(["ffmpeg", "-y", "-i", "audio/mix_raw.wav", "-af", "loudnorm=I=-14:TP=-1.0:LRA=7", "-ar", str(SR), "-ac", "1", "audio/final_audio.wav"], check=True)
+          EOF
+
+      - name: Render 600 frames (10s @ 60fps) & Encode MP4
+        run: |
+          node render.mjs
+          python3 audio/audio_mix.py
+          ffmpeg -y -framerate 60 -i frames/f%04d.jpg -i audio/final_audio.wav -i subtitles/subtitles.srt \
+            -map 0:v:0 -map 1:a:0 -map 2:s:0 -c:v libx264 -crf 16 -preset slow -pix_fmt yuv420p -r 60 \
+            -c:a aac -b:a 192k -c:s mov_text -metadata:s:s:0 language=ind -movflags +faststart -shortest out/faktura_10s_60fps.mp4
+          ffmpeg -y -i out/faktura_10s_60fps.mp4 -vf "select='not(mod(n\,60))',scale=360:640,tile=5x2" -frames:v 1 out/qa_sheet.jpg
+
+      - name: Upload MP4 & QA Sheet
+        uses: actions/upload-artifact@v4
+        with:
+          name: faktura-10s-60fps-output
+          path: |
+            out/faktura_10s_60fps.mp4
+            out/qa_sheet.jpg
+          retention-days: 14
